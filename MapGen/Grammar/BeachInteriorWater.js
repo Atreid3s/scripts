@@ -49,14 +49,31 @@ MapGen.Grammar = MapGen.Grammar || {};
         }
         var previous = 0, start = -Math.floor(length / 2);
         var meander = shape === "meander";
+        // Each bank wanders a cell in or out on its own, a step at a time, so
+        // the banks are not two parallel straight lines (a bend of even width
+        // read as a drawn chevron, a pond as an octagon)
+        var bankSalt = Math.floor(phase * 1000) + length * 7 + (vertical ? 1 : 0);
+        var bankA = 0, bankB = 0;
+        // (back to the cap a cell a step; and not with the centreline the same
+        // way, or that bank would move two cells in one step)
+        function wander(bank, step, side, edgeMove) {
+            var roll = MapGen.Random.HashTile(c.Seed, bankSalt + step, side, 877) % 6;
+            var next = roll === 0 ? bank - 1 : roll === 1 ? bank + 1 : bank;
+            next = Math.max(0, Math.min(Math.min(radius >= 2 ? 2 : 1, length - 3 - step), next));
+            if(edgeMove && (next - bank) === edgeMove) next = bank;
+            return next;
+        }
         for(var step = 0; step < length && complete; ++step) {
             var t = start + step, progress = step / (length - 1), along = 2 * progress - 1;
             var bend = shape === "channel" ? 2.5 : shape === "lagoon" ? 1.2 : 0.85;
             var offset = Math.round(meander ?
-                Math.sin(progress * Math.PI * 2 + phase) * Math.min(6, length * 0.21) :
+                // a slope under one cell a step: a sharper bend is cut into two
+                // straight 45-degree legs (a chevron)
+                Math.sin(progress * Math.PI * 1.5 + phase) * Math.min(4, length * 0.12) :
                 Math.sin(t * 0.35 + phase) * bend);
             if(step || !meander)
                 offset = Math.max(previous - 1, Math.min(previous + 1, offset));
+            var shift = step ? offset - previous : 0;
             previous = offset;
             // At least three cells across both ends: the atlas has no
             // three-sided water cap. Broad bodies taper into rounded ends.
@@ -66,7 +83,15 @@ MapGen.Grammar = MapGen.Grammar || {};
             if(meander)
                 spread += Math.max(0, 1 - Math.abs(progress - 0.67) * 7);
             var half = Math.max(1, Math.round(spread));
-            for(var cross = -half; cross <= half && complete; ++cross)
+            // Not at the ends: the atlas needs three cells across a cap
+            if(step >= 2 && step < length - 2) {
+                // bank A's edge lies at -half-bankA: it grows outward as the
+                // centreline moves to -1; bank B's the other way
+                bankA = wander(bankA, step, 1, -shift);
+                bankB = wander(bankB, step, 2, shift);
+            } else
+                bankA = bankB = 0;
+            for(var cross = -half - bankA; cross <= half + bankB && complete; ++cross)
                 add(vertical ? cx + offset + cross : cx + t,
                     vertical ? cy + t : cy + offset + cross);
         }
