@@ -1582,6 +1582,150 @@ MapGen.Terrain.Smoothing.Ice = MapGen.Terrain.Smoothing.Ice || {};
         return changed;
     };
 
+    // Shore pieces whose picture does not run on into the piece beside them: the same bank piece
+    // stacked on itself down a shoreline (its saw-toothed edge steps at every border), a bank that
+    // ends where the next one starts lower. Each such cell takes, of the pieces with its class and
+    // the shoreline's contents, the one whose pixel edges (rec.edges) meet its neighbours' best,
+    // never one whose terrain edges meet them worse (the shoreline stays where it is).
+    pIce.PolishShoreVisualSeams = function(pContext, pChars, pTiles, pEdgeData) {
+        if(!pEdgeData || !pEdgeData.byCenter || !pEdgeData.tiles)
+            return 0;
+
+        var Core = MapGen.Terrain.Smoothing.Core;
+        var self = this;
+        var tilesData = pEdgeData.tiles;
+        var byCenter = pEdgeData.byCenter;
+        var charToClass = this.CharToClass();
+        var defaultClass = charToClass["__default__"] || "snow";
+        var width = pContext.Width;
+        var height = pContext.Height;
+        var layers = pContext.Layers || {};
+        var changed = 0;
+        var dirs = [{ dx: 0, dy: -1, a: "N", b: "S" }, { dx: 1, dy: 0, a: "E", b: "W" },
+                    { dx: 0, dy: 1, a: "S", b: "N" }, { dx: -1, dy: 0, a: "W", b: "E" }];
+
+        function classAt(x, y) {
+            if(x < 0 || y < 0 || x >= width || y >= height)
+                return defaultClass;
+            var ch = MapGen.Layers.Get(pChars, x, y, "");
+            return charToClass[ch] || defaultClass;
+        }
+
+        function recAt(x, y) {
+            if(x < 0 || y < 0 || x >= width || y >= height)
+                return null;
+            return tilesData[String(MapGen.Layers.Get(pTiles, x, y, 0) & 0x1FF)] || null;
+        }
+
+        // what this pass leaves alone: fords and crossings, what a building or bridge fitted its
+        // edge to, cells taken by something, outside a local render's region
+        function protectedCell(x, y) {
+            if(!self.LocalRenderTileDirty(pContext, x, y))
+                return true;
+            if(layers.crossing && MapGen.Layers.Get(layers.crossing, x, y, 0))
+                return true;
+            if(layers.occupied && MapGen.Layers.Get(layers.occupied, x, y, 0))
+                return true;
+            if(layers.structureEdgeHints && MapGen.Layers.Get(layers.structureEdgeHints, x, y, null))
+                return true;
+            return false;
+        }
+
+        // pixels along the four borders that do not meet the neighbour's (stops at pLimit)
+        function visualMiss(rec, nrecs, pLimit) {
+            var miss = 0;
+            for(var i = 0; i < 4; ++i) {
+                var n = nrecs[i];
+                if(!n || !n.edges)
+                    continue;
+                var e = rec.edges[dirs[i].a], f = n.edges[dirs[i].b];
+                for(var k = 0; k < 16; ++k)
+                    if(e.charAt(k) !== f.charAt(k) && ++miss >= pLimit)
+                        return miss;
+            }
+            return miss;
+        }
+
+        function terrainScore(rec, nrecs, x, y) {
+            var edges = rec.terrainEdges || rec.edges, score = 0;
+            for(var i = 0; i < 4; ++i) {
+                var ne = nrecs[i] ? (nrecs[i].terrainEdges || nrecs[i].edges) : null;
+                score += Core.ScoreEdgeMatch(edges[dirs[i].a], ne ? ne[dirs[i].b] : null,
+                    ne ? null : Core.EdgeRuleHintGlyph(classAt(x + dirs[i].dx, y + dirs[i].dy)));
+            }
+            return score;
+        }
+
+        function tryCell(x, y) {
+            var cls = classAt(x, y);
+            if(cls !== "ice" && cls !== "shallow")
+                return false;
+            var aquatic = false;
+            for(var i = 0; i < 4 && !aquatic; ++i) {
+                var nc = classAt(x + dirs[i].dx, y + dirs[i].dy);
+                aquatic = nc === "shallow" || nc === "deep";
+            }
+            if(!aquatic || protectedCell(x, y))
+                return false;
+            var cur = recAt(x, y);
+            if(!cur || !cur.edges || cur.center !== cls)
+                return false;       // (a wet cell kept with a snow centre: a cliff's or a tree's apron)
+            var nrecs = [];
+            for(var d = 0; d < 4; ++d)
+                nrecs.push(recAt(x + dirs[d].dx, y + dirs[d].dy));
+            var curMiss = visualMiss(cur, nrecs, 64);
+            if(curMiss < 4)
+                return false;
+            var curTerrain = terrainScore(cur, nrecs, x, y);
+            var required = self.ShorelineTransitionContentsForClass(classAt, x, y, cls, width, height);
+            var candidates = byCenter[cls] || [];
+            var bestMiss = curMiss - 2, ties = [];     // at least three pixels better
+            for(var c = 0; c < candidates.length; ++c) {
+                var id = candidates[c] & 0x1FF, rec = tilesData[String(id)];
+                if(!rec || !rec.edges || rec === cur || rec.contents.indexOf(cls) < 0)
+                    continue;
+                if(required && !self.TileContentsExact(rec, required))
+                    continue;
+                var miss = visualMiss(rec, nrecs, bestMiss + 1);
+                if(miss > bestMiss)
+                    continue;
+                if(terrainScore(rec, nrecs, x, y) < curTerrain - 0.001)
+                    continue;       // the shoreline stays where it is
+                if(miss < bestMiss || !ties.length) { bestMiss = miss; ties = [id]; }
+                else ties.push(id);
+            }
+            if(!ties.length)
+                return false;
+            MapGen.Layers.Set(pTiles, x, y, ties[MapGen.Random.HashTile(pContext.Seed || 0, x, y, 9151) % ties.length]);
+            return true;
+        }
+
+        // the whole region once, then again only around what changed (each swap lowers the
+        // pixels that do not meet, so it ends)
+        var bounds = this.LocalRenderBounds(pContext, 0);
+        var todo = [];
+        for(var y = bounds.minY; y <= bounds.maxY; ++y)
+            for(var x = bounds.minX; x <= bounds.maxX; ++x)
+                todo.push(x, y);
+        for(var pass = 0; pass < 3 && todo.length; ++pass) {
+            var next = [], queued = {};
+            for(var t = 0; t < todo.length; t += 2) {
+                if(!tryCell(todo[t], todo[t + 1]))
+                    continue;
+                ++changed;
+                for(var q = 0; q < 4; ++q) {
+                    var qx = todo[t] + dirs[q].dx, qy = todo[t + 1] + dirs[q].dy, key = qx + "," + qy;
+                    if(qx < bounds.minX || qy < bounds.minY || qx > bounds.maxX || qy > bounds.maxY || queued[key])
+                        continue;
+                    queued[key] = 1;
+                    next.push(qx, qy);
+                }
+            }
+            todo = next;
+        }
+        return changed;
+    };
+
     pIce.PolishLowerShoreRuns = function(pContext, pChars, pTiles, pEdgeData) {
         if(!pEdgeData || !pEdgeData.tiles)
             return 0;
@@ -2136,6 +2280,8 @@ MapGen.Terrain.Smoothing.Ice = MapGen.Terrain.Smoothing.Ice || {};
         this.DumpTileLayerNamed(pContext, tiles, "icetiles_after_repeating_shore_" + pContext.Seed + ".txt");
         var lowerShorePolish = _profileSub("IceRender.Polish.LowerShoreRuns", function() { return self.PolishLowerShoreRuns(pContext, chars, tiles, data.edges); });
         this.DumpTileLayerNamed(pContext, tiles, "icetiles_after_lower_shore_" + pContext.Seed + ".txt");
+        var shoreVisualPolish = _profileSub("IceRender.Polish.ShoreVisualSeams", function() { return self.PolishShoreVisualSeams(pContext, chars, tiles, data.edges); });
+        this.DumpTileLayerNamed(pContext, tiles, "icetiles_after_shore_visual_" + pContext.Seed + ".txt");
         var protectFn = function(pX, pY) {
             var finalChar = MapGen.Layers.Get(chars, pX, pY, "");
             if(pContext.Layers.trimmedTreeProtrusion &&
@@ -2278,6 +2424,7 @@ MapGen.Terrain.Smoothing.Ice = MapGen.Terrain.Smoothing.Ice || {};
             PureIceInteriorPolish: pureIceInteriorPolish,
             PureSnowInteriorPolish: pureSnowInteriorPolish,
             RepeatingShorePolish: repeatingShorePolish,
+            ShoreVisualPolish: shoreVisualPolish,
             LowerShorePolish: lowerShorePolish,
             InteriorVariantSwaps: interiorVariantSwaps
         };
